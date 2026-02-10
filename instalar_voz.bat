@@ -22,20 +22,18 @@ pip install SpeechRecognition
 echo 5. Instalando pyttsx3...
 pip install pyttsx3
 
-echo.
-echo 6. Instalando PyAudio (puede fallar en Windows)...
-pip install pipwin
-pipwin install pyaudio
+echo 6. Instalando python-dateutil...
+pip install python-dateutil
 
 echo.
 echo ========================================
 echo  VERIFICANDO INSTALACIONES...
 echo ========================================
 echo.
-pip list | findstr /i "numpy scipy sounddevice speech pyttsx3 pyaudio"
+pip list | findstr /i "numpy scipy sounddevice SpeechRecognition pyttsx3 python-dateutil"
 
 echo.
-echo ✅ Si ves las 6 librerías arriba, TODO ESTÁ INSTALADO
+echo ✅ Instalación completada SIN PyAudio
 echo.
 echo 🚀 Ahora ejecuta: python run.py
 echo.

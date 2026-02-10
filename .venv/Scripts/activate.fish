@@ -33,7 +33,7 @@ end
 # Unset irrelevant variables.
 deactivate nondestructive
 
-set -gx VIRTUAL_ENV 'D:\PROYECTOS ITALO\smarttask-organizer2\.venv'
+set -gx VIRTUAL_ENV 'C:\proyecto de construccion de software\smarttask-organizer2\.venv'
 
 set -gx _OLD_VIRTUAL_PATH $PATH
 set -gx PATH "$VIRTUAL_ENV/"Scripts $PATH

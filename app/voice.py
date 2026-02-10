@@ -1,13 +1,14 @@
 """
 Módulo de voz REAL - Reconocimiento de voz con micrófono
-Versión FUNCIONAL con sounddevice + SpeechRecognition
+Versión FUNCIONAL con sounddevice + SpeechRecognition (SIN PyAudio)
 """
 import threading
 import tempfile
 import os
 import re
-from datetime import datetime
 import queue
+import time
+from datetime import datetime
 
 class VoiceAssistant:
     def __init__(self):
@@ -17,7 +18,7 @@ class VoiceAssistant:
         self.recording = False
         self.audio_queue = queue.Queue()
         
-        print("🎤 INICIANDO SISTEMA DE VOZ REAL...")
+        print("🎤 INICIANDO SISTEMA DE VOZ (SoundDevice)...")
         
         # 1. Verificar e importar TODAS las librerías necesarias
         self._verificar_importaciones()
@@ -33,7 +34,7 @@ class VoiceAssistant:
     def _verificar_importaciones(self):
         """Verificar que todas las librerías estén instaladas"""
         try:
-            global np, sd, wavfile, sr
+            global np, sd, wavfile, sr, pyttsx3
             import numpy as np
             import sounddevice as sd
             from scipy.io import wavfile
@@ -48,55 +49,37 @@ class VoiceAssistant:
             return False
     
     def _inicializar_tts(self):
-        """Inicializar síntesis de voz"""
+        """Inicializar motor de texto a voz"""
         try:
-            import pyttsx3
             self.tts_engine = pyttsx3.init()
+            self.tts_engine.setProperty('rate', 150)  # Velocidad
+            self.tts_engine.setProperty('volume', 1.0) # Volumen
             
-            # Buscar voz en español
-            voices = self.tts_engine.getProperty('voices')
-            for voice in voices:
-                if 'spanish' in voice.name.lower() or 'español' in voice.name.lower():
-                    self.tts_engine.setProperty('voice', voice.id)
+            # Intentar poner voz en español
+            voces = self.tts_engine.getProperty('voices')
+            for voz in voces:
+                if 'spanish' in voz.name.lower() or 'es' in voz.languages:
+                    self.tts_engine.setProperty('voice', voz.id)
                     break
-            
-            self.tts_engine.setProperty('rate', 160)
-            self.tts_engine.setProperty('volume', 1.0)
-            print("  ✅ Síntesis de voz: LISTA")
         except Exception as e:
-            print(f"  ⚠️  Síntesis de voz: {str(e)[:50]}")
-            self.tts_engine = None
+            print(f"  ⚠️ Error inicializando TTS: {e}")
     
     def _inicializar_reconocimiento(self):
-        """Inicializar sistema de reconocimiento"""
+        """Inicializar sistema de reconocimiento SIN PyAudio"""
         try:
-            import speech_recognition as sr
+            print("\n  🔍 INICIALIZANDO RECONOCIMIENTO (SoundDevice)...")
             self.recognizer = sr.Recognizer()
-            
-            # Verificar micrófonos disponibles
-            print("\n  🔍 BUSCANDO MICRÓFONOS...")
-            mic_list = sr.Microphone.list_microphone_names()
-            
-            if not mic_list:
-                print("  ❌ NO SE ENCONTRARON MICRÓFONOS")
-                self.voice_available = False
-                return
-            
-            print(f"  ✅ {len(mic_list)} micrófonos encontrados:")
-            for i, mic_name in enumerate(mic_list):
-                print(f"     [{i}] {mic_name}")
-            
-            # Configurar micrófono por defecto
-            self.microphone = sr.Microphone()
-            
-            # Ajustar para ruido ambiente
-            with self.microphone as source:
-                print("  🔊 Calibrando para ruido ambiente...")
-                self.recognizer.adjust_for_ambient_noise(source, duration=1)
-                print("  ✅ Calibración completada")
-            
             self.voice_available = True
-            print("  🎤 Sistema de reconocimiento: LISTO")
+            
+            # Listar dispositivos para confirmar que sounddevice funciona
+            try:
+                devices = sd.query_devices()
+                input_devices = [d for d in devices if d['max_input_channels'] > 0]
+                print(f"  🎤 {len(input_devices)} dispositivos de entrada encontrados con SoundDevice")
+            except Exception as e:
+                print(f"  ⚠️ Error consultando dispositivos: {e}")
+                
+            print("  🎤 Sistema de reconocimiento: LISTO (Custom SoundDevice Recorder)")
             
         except Exception as e:
             print(f"  ❌ Error inicializando reconocimiento: {e}")
@@ -124,70 +107,140 @@ class VoiceAssistant:
     # FUNCIÓN PRINCIPAL - RECONOCIMIENTO DE VOZ REAL
     # ============================================================
     
-    def escuchar_y_parsear(self, callback=None):
+    def _grabar_audio_sounddevice(self, duracion_max=30, umbral_silencio=0.01):
         """
-        ESCUCHA REALMENTE por micrófono y parsea el texto
-        Esta es la función que debes llamar desde el botón 🎤
+        Graba audio usando sounddevice hasta que detecta silencio o tiempo límite.
+        Retorna el path del archivo temporal WAV, o None si falló.
         """
         if not self.voice_available:
-            self.hablar("El sistema de voz no está disponible. Instala las librerías necesarias.")
-            messagebox.showerror("Error", 
-                "Faltan librerías. Ejecuta:\npip install numpy scipy sounddevice SpeechRecognition pyttsx3")
             return None
+            
+        fs = 44100  # Frecuencia de muestreo
+        canales = 1 # Mono
         
-        print("\n" + "="*70)
-        print("🎤 MODO DICTADO ACTIVADO - HABLA AHORA")
-        print("="*70)
-        print("Instrucciones:")
-        print("1. Habla claramente y de forma continua")
-        print("2. Usa palabras clave: detalle, fecha, prioridad, categoría")
-        print("3. Ejemplo: 'Reunión semanal detalle preparar informe fecha quince diciembre prioridad alta categoría trabajo'")
-        print("4. Di 'terminar' al final para guardar automáticamente")
-        print("="*70)
+        print(f"  🎙️ Iniciando grabación (máx {duracion_max}s)...")
         
-        self.hablar("Dictado activado. Por favor, habla ahora tu tarea completa.")
+        grabacion = []
+        silencio_contador = 0
+        silencio_max = 2.5 # Segundos de silencio para parar
+        bloque_duracion = 0.5 # Segundos por bloque de análisis
+        bloques_max = int(duracion_max / bloque_duracion)
+        
+        muestras_por_bloque = int(fs * bloque_duracion)
         
         try:
-            import speech_recognition as sr
+            with sd.InputStream(samplerate=fs, channels=canales) as stream:
+                for _ in range(bloques_max):
+                    # Leer bloque
+                    audio_chunk, overflowed = stream.read(muestras_por_bloque)
+                    if overflowed:
+                        print("    ⚠️ Overflow de audio (ignorable)")
+                        
+                    grabacion.append(audio_chunk)
+                    
+                    # Calcular volumen (RMS)
+                    rms = np.sqrt(np.mean(audio_chunk**2))
+                    
+                    # Detectar silencio
+                    if rms < umbral_silencio:
+                        silencio_contador += bloque_duracion
+                    else:
+                        silencio_contador = 0 # Resetear si hay ruido
+                        
+                    # Si hay mucho silencio, parar (pero asegurar que grabamos al menos algo)
+                    if silencio_contador >= silencio_max and len(grabacion) > (2/bloque_duracion):
+                        print("  🛑 Silencio detectado, terminando grabación.")
+                        break
+                        
+            # Concatenar
+            if not grabacion:
+                return None
+                
+            audio_completo = np.concatenate(grabacion, axis=0)
             
-            # Usar el micrófono
-            with self.microphone as source:
-                print("⏺️  Grabando... (habla ahora)")
-                self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
-                audio = self.recognizer.listen(source, timeout=10, phrase_time_limit=20)
-                print("✅ Grabación completada")
+            # CONVERTIR A INT16 (CRÍTICO PARA SpeechRecognition)
+            # sounddevice graba en float32 (-1.0 a 1.0), pero wavfile/sr prefiere int16
+            audio_int16 = (audio_completo * 32767).astype(np.int16)
             
-            # Transcribir
-            print("🔄 Transcribiendo...")
-            texto = self.recognizer.recognize_google(audio, language='es-ES').lower()
-            print(f"📝 TEXTO RECONOCIDO: {texto}")
+            # Guardar a archivo temporal
+            temp_file = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)
+            wavfile.write(temp_file.name, fs, audio_int16)
+            temp_file.close()
             
+            return temp_file.name
+            
+        except Exception as e:
+            print(f"  ❌ Error grabando audio: {e}")
+            return None
+
+    def escuchar_y_parsear(self, callback=None):
+        """
+        ESCUCHA REALMENTE usando SoundDevice y parsea el texto.
+        """
+        if not self.voice_available:
+            self.hablar("El sistema de voz no está disponible.")
+            return None
+    
+        print("\n" + "="*70)
+        print("🎤 MODO DICTADO ACTIVADO (SoundDevice)")
+        print("="*70)
+    
+        self.hablar("Te escucho. Tienes 30 segundos.")
+    
+        try:
+            # 1. Grabar audio a archivo temporal
+            wav_path = self._grabar_audio_sounddevice(duracion_max=30)
+            
+            if not wav_path:
+                self.hablar("No se pudo grabar el audio.")
+                return None
+                
+            print(f"  💾 Audio guardado temporalmente en: {wav_path}")
+            
+            # 2. Usar SpeechRecognition con el archivo de audio
+            with sr.AudioFile(wav_path) as source:
+                print("  🔄 Procesando archivo de audio...")
+                audio_data = self.recognizer.record(source)
+                
+                print("  ☁️ Enviando a Google Speech Recognition...")
+                texto = self.recognizer.recognize_google(audio_data, language='es-ES').lower()
+                print(f"  📝 TEXTO RECONOCIDO: {texto}")
+            
+            # Limpiar archivo temporal
+            try:
+                os.remove(wav_path)
+            except:
+                pass
+        
             # Parsear el texto
             datos = self._parsear_texto_inteligente(texto)
-            
+        
             # Hablar confirmación
             if datos['titulo']:
-                self.hablar(f"Título recibido: {datos['titulo']}")
-            
+                self.hablar(f"Entendido: {datos['titulo']}")
+                print(f"🎯 Título extraído: {datos['titulo']}")
+        
             # Llamar al callback si existe
             if callback:
                 callback(datos)
-            
+        
             return datos
-            
-        except sr.WaitTimeoutError:
-            self.hablar("No escuché nada. Intenta de nuevo.")
-            print("⏰ Tiempo de espera agotado")
+        
         except sr.UnknownValueError:
-            self.hablar("No pude entender lo que dijiste. Intenta de nuevo.")
+            self.hablar("No pude entender lo que dijiste.")
             print("❌ No se pudo entender el audio")
         except sr.RequestError as e:
-            self.hablar("Error en el servicio de voz. Verifica tu conexión a internet.")
+            self.hablar("Error de conexión con el servicio de voz.")
             print(f"❌ Error del servicio: {e}")
         except Exception as e:
             self.hablar("Ocurrió un error al procesar tu voz.")
             print(f"❌ Error inesperado: {e}")
-        
+            
+            # Intentar limpiar archivo en caso de error
+            if 'wav_path' in locals():
+                try: os.remove(wav_path)
+                except: pass
+    
         return None
     
     def _parsear_texto_inteligente(self, texto):
@@ -259,10 +312,8 @@ class VoiceAssistant:
     def _convertir_fecha_voz_a_texto(self, texto_fecha):
         """
         Convierte fecha hablada a formato DD/MM/AAAA
-        Ej: "quince de diciembre de dos mil veinticuatro" -> "15/12/2024"
         """
         texto_fecha = texto_fecha.lower().strip()
-        print(f"  📅 Procesando fecha: {texto_fecha}")
         
         # Diccionario completo
         numeros = {
@@ -336,10 +387,8 @@ class VoiceAssistant:
         # Valores por defecto
         if not año:
             año = str(datetime.now().year)
-        
         if not dia:
             dia = '01'
-        
         if not mes:
             mes = '01'
         
@@ -349,7 +398,6 @@ class VoiceAssistant:
             año = '20' + año
         
         fecha_formateada = f"{dia}/{mes}/{año}"
-        print(f"  ✅ Fecha formateada: {fecha_formateada}")
         return fecha_formateada
     
     def _extraer_prioridad(self, texto):
@@ -386,22 +434,17 @@ class VoiceAssistant:
     # ============================================================
     
     def escuchar(self, timeout=5):
-        """Función de compatibilidad - NO USAR, usar escuchar_y_parsear"""
-        print("\n⚠️  Usa escuchar_y_parsear() para dictado real por voz")
+        """Función de compatibilidad"""
         return self.escuchar_y_parsear()
     
     def iniciar_modo_voz(self):
         """Iniciar modo voz general"""
         self.is_listening = True
-        self.hablar("Modo voz general activado. Usa el botón de micrófono en el formulario para dictar tareas.")
-        print("\n🔊 MODO VOZ GENERAL ACTIVADO")
         return True
     
     def detener_modo_voz(self):
         """Detener modo voz"""
         self.is_listening = False
-        self.hablar("Modo voz desactivado")
-        print("\n🔊 Modo voz desactivado")
 
 # Instancia global
 try:
@@ -415,7 +458,7 @@ except Exception as e:
             self.is_listening = False
         def hablar(self, texto): print(f"🤖: {texto}")
         def escuchar_y_parsear(self, callback=None): 
-            print("❌ Voz no disponible - Instala las librerías")
+            print("❌ Voz no disponible")
             return None
         def escuchar(self, timeout=5): return None
         def iniciar_modo_voz(self): return False

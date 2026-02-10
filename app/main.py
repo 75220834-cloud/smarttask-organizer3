@@ -1007,14 +1007,21 @@ class SmartTaskApp:
    
     def _abrir_crear_tarea(self):
         """HU01 - Crear nueva tarea CON VOZ"""
-        # Importar aquí para evitar problemas de importación circular
         try:
+            # Importar voice_assistant global
             from app.voice import voice_assistant
-            voz_disponible = voice_assistant.voice_available
-        except:
-            voz_disponible = False
-            voice_assistant = None
+        except ImportError:
+            # Si falla, usar dummy
+            class DummyVoice:
+                def __init__(self): 
+                    self.voice_available = False
+                    self.is_listening = False
+                def hablar(self, texto): print(f"🤖: {texto}")
+                def escuchar_y_parsear(self, callback=None): return None
+        
+            voice_assistant = DummyVoice()
     
+        # Crear diálogo con el asistente disponible
         dialog = CrearTareaDialog(self.root, self._cargar_tareas, voice_assistant)
         self.root.wait_window(dialog.top)
     
